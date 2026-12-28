@@ -1,0 +1,59 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: cargo doc --no-deps --locked
+        env:
+          RUSTDOCFLAGS: -D warnings
+
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install stable --profile minimal
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --locked
+
+  # The real redis-cli and redis-benchmark must be able to talk to us.
+  redis-tools:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install stable --profile minimal
+      - uses: Swatinem/rust-cache@v2
+      - run: sudo apt-get update && sudo apt-get install --yes redis-tools
+      - run: cargo build --release --locked
+      - name: Talk to the server
+        run: |
+          ./target/release/ember --dir "$RUNNER_TEMP/data" serve --addr 127.0.0.1:7000 &
+          until redis-cli -p 7000 ping; do sleep 0.1; done
+          test "$(redis-cli -p 7000 set greeting hello)" = OK
+          test "$(redis-cli -p 7000 get greeting)" = hello
+          test "$(redis-cli -p 7000 del greeting)" = 1
+          redis-benchmark -p 7000 -t set,get -n 20000 -c 50 -P 16 -q
+          kill %1
+          wait %1

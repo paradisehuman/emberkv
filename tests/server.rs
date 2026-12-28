@@ -217,6 +217,19 @@ fn many_clients_can_write_durably_at_once() {
     assert_eq!(common::open(dir.path()).len(), CLIENTS * WRITES);
 }
 
+/// `OK` is a promise that the write survives a power cut.
+#[test]
+fn a_write_is_synced_before_it_is_confirmed() {
+    let dir = tempdir().unwrap();
+    let server = Server::start_with(dir.path(), Options::default(), 1);
+    let mut client = server.client();
+    for n in 1..=3 {
+        client.set(b"k", b"v").unwrap();
+        let info = client.info().unwrap();
+        assert!(info.contains(&format!("fsyncs:{n}\r\n")), "{info}");
+    }
+}
+
 #[test]
 fn an_idle_connection_does_not_delay_shutdown() {
     let dir = tempdir().unwrap();
