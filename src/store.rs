@@ -4,9 +4,10 @@ use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 use crate::record::{self, MAX_KEY_LEN, MAX_VALUE_LEN};
 use crate::segment::{self, Builder, Segment};
@@ -17,6 +18,8 @@ use crate::{Error, Result};
 pub enum SyncPolicy {
     /// Before a write returns. Nothing acknowledged is lost in a power cut.
     Always,
+    /// In the background, this often. A power cut loses at most about this much.
+    Interval(Duration),
     /// Whenever the operating system decides. Survives a crash of the process,
     /// but a power cut can lose the most recent writes.
     Never,
@@ -49,12 +52,19 @@ pub struct Stats {
     pub live_bytes: u64,
     /// Size of the whole log, overwritten and deleted data included.
     pub total_bytes: u64,
+    /// How often written data was forced to disk since the store was opened.
+    pub fsyncs: u64,
 }
+
+/// Identifies a write, so that [`Store::commit`] can wait for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Ticket(u64);
 
 /// A key-value store in a directory. All methods can be called from any thread.
 pub struct Store {
     core: Arc<Core>,
-    compactor: Option<JoinHandle<()>>,
+    /// Background threads. They stop when the store is dropped.
+    threads: Vec<JoinHandle<()>>,
 }
 
 /// The store itself, shared with the background thread.
@@ -62,16 +72,33 @@ struct Core {
     dir: PathBuf,
     options: Options,
     /// Held for the duration of a compaction, so that only one runs at a time.
-    /// Lock order: `compaction`, then `writer`, then `state`.
+    /// Lock order: `compaction`, then `writer`, then `state`. `group` is never
+    /// held while taking another lock.
     compaction: Mutex<()>,
     writer: Mutex<Writer>,
     state: RwLock<State>,
+    group: Mutex<Group>,
+    /// Notified whenever an fsync has finished.
+    synced: Condvar,
+    fsyncs: AtomicU64,
+    /// Set when an fsync failed. The kernel may have dropped the unwritten
+    /// pages, so a later fsync could succeed without the data being there.
+    poisoned: AtomicBool,
     signal: Signal,
     /// Holds the lock on the directory until the store is dropped.
     _lock: File,
 }
 
-/// How the background compaction thread is told what to do.
+/// Progress of the group commit, see [`Core::make_durable`].
+#[derive(Default)]
+struct Group {
+    /// All writes up to this number are on disk.
+    durable: u64,
+    /// Whether some thread is running an fsync right now.
+    syncing: bool,
+}
+
+/// How the background threads are told what to do.
 #[derive(Default)]
 struct Signal {
     requested: Mutex<bool>,
@@ -86,9 +113,8 @@ struct Writer {
     offset: u64,
     /// Reused between writes to avoid allocating.
     buf: Vec<u8>,
-    /// Set when an fsync failed. The kernel may have dropped the unwritten
-    /// pages, so a later fsync could succeed without the data being there.
-    poisoned: bool,
+    /// Number of writes so far. The value after a write is its ticket.
+    written: u64,
 }
 
 /// What readers need. Kept separate from [`Writer`] so that reads never wait
@@ -137,7 +163,6 @@ impl Store {
         fs::create_dir_all(&dir)?;
         let lock = segment::lock_dir(&dir)?;
         let (state, active, offset) = recover(&dir)?;
-        let auto_compact = options.auto_compact;
         let core = Arc::new(Core {
             dir,
             options,
@@ -146,40 +171,89 @@ impl Store {
                 active,
                 offset,
                 buf: Vec::new(),
-                poisoned: false,
+                // After a crash, recovered records may only be in the OS cache.
+                // Counting them as one write that isn't durable covers that.
+                written: u64::from(offset > segment::HEADER_LEN),
             }),
             state: RwLock::new(state),
+            group: Mutex::default(),
+            synced: Condvar::new(),
+            fsyncs: AtomicU64::new(0),
+            poisoned: AtomicBool::new(false),
             signal: Signal::default(),
             _lock: lock,
         });
-        let compactor = if auto_compact {
-            let core = Arc::clone(&core);
-            let thread = thread::Builder::new().name("ember-compact".into());
-            Some(thread.spawn(move || core.compact_when_requested())?)
-        } else {
-            None
+        let mut store = Store {
+            core,
+            threads: Vec::new(),
         };
-        Ok(Store { core, compactor })
+        if store.core.options.auto_compact {
+            store.spawn("ember-compact", Core::compact_when_requested)?;
+        }
+        if let SyncPolicy::Interval(interval) = store.core.options.sync {
+            store.spawn("ember-sync", move |core| core.sync_every(interval))?;
+        }
+        Ok(store)
+    }
+
+    fn spawn(&mut self, name: &str, body: impl FnOnce(&Core) + Send + 'static) -> Result<()> {
+        let core = Arc::clone(&self.core);
+        let thread = thread::Builder::new().name(name.into());
+        self.threads.push(thread.spawn(move || body(&core))?);
+        Ok(())
     }
 
     pub fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
         self.core.get(key)
     }
 
+    /// Stores `value` under `key`, replacing any previous value.
+    ///
+    /// Other threads can see the new value slightly before this returns, that
+    /// is, before it is guaranteed to survive a power cut.
     pub fn set(&self, key: &[u8], value: &[u8]) -> Result<()> {
+        self.commit(self.set_nowait(key, value)?)
+    }
+
+    /// Removes a key. Returns whether it existed.
+    pub fn delete(&self, key: &[u8]) -> Result<bool> {
+        let Some(ticket) = self.delete_nowait(key)? else {
+            return Ok(false);
+        };
+        self.commit(ticket)?;
+        Ok(true)
+    }
+
+    /// Like [`set`](Self::set), but doesn't wait for the disk. The write is only
+    /// as durable as `set` promises once [`commit`](Self::commit) returns, which
+    /// covers all earlier writes as well.
+    pub fn set_nowait(&self, key: &[u8], value: &[u8]) -> Result<Ticket> {
         check_sizes(key, value)?;
         let mut writer = self.core.lock_writer()?;
         self.core.append(&mut writer, key, Some(value))
     }
 
-    /// Removes a key. Returns whether it existed.
-    pub fn delete(&self, key: &[u8]) -> Result<bool> {
+    /// Like [`delete`](Self::delete), but doesn't wait for the disk. Returns
+    /// `None` if the key didn't exist.
+    pub fn delete_nowait(&self, key: &[u8]) -> Result<Option<Ticket>> {
         let mut writer = self.core.lock_writer()?;
         if !self.core.read_state().index.contains_key(key) {
-            return Ok(false);
+            return Ok(None);
         }
-        self.core.append(&mut writer, key, None)?;
-        Ok(true)
+        self.core.append(&mut writer, key, None).map(Some)
+    }
+
+    /// Waits until a write is as durable as the [`SyncPolicy`] demands.
+    pub fn commit(&self, ticket: Ticket) -> Result<()> {
+        match self.core.options.sync {
+            SyncPolicy::Always => self.core.make_durable(ticket),
+            SyncPolicy::Interval(_) | SyncPolicy::Never => Ok(()),
+        }
+    }
+
+    /// Forces everything written so far to disk, whatever the [`SyncPolicy`].
+    pub fn flush(&self) -> Result<()> {
+        self.core.flush()
     }
 
     /// Number of keys.
@@ -198,6 +272,7 @@ impl Store {
             segments: state.segments.len(),
             live_bytes: state.live_bytes,
             total_bytes: state.total_bytes,
+            fsyncs: self.core.fsyncs.load(Ordering::Relaxed),
         }
     }
 
@@ -228,13 +303,18 @@ impl Store {
 
 impl Drop for Store {
     fn drop(&mut self) {
-        if let Some(compactor) = self.compactor.take() {
-            let requested = self.core.signal.requested.lock();
-            self.core.signal.shutdown.store(true, Ordering::Relaxed);
-            drop(requested);
-            self.core.signal.changed.notify_all();
-            // Waiting guarantees that the directory is unlocked afterwards.
-            let _ = compactor.join();
+        let requested = self.core.signal.requested.lock();
+        self.core.signal.shutdown.store(true, Ordering::Relaxed);
+        drop(requested);
+        self.core.signal.changed.notify_all();
+        // Waiting guarantees that the directory is unlocked afterwards.
+        for thread in self.threads.drain(..) {
+            let _ = thread.join();
+        }
+        if let SyncPolicy::Interval(_) = self.core.options.sync {
+            // There is nobody left to report an error to. Call `flush` before
+            // dropping the store to find out.
+            let _ = self.core.flush();
         }
     }
 }
@@ -253,7 +333,7 @@ impl Core {
         segment.read_value(location.offset, location.len).map(Some)
     }
 
-    fn append(&self, writer: &mut Writer, key: &[u8], value: Option<&[u8]>) -> Result<()> {
+    fn append(&self, writer: &mut Writer, key: &[u8], value: Option<&[u8]>) -> Result<Ticket> {
         let len = record::encoded_len(key, value) as u64;
         let has_records = writer.offset > segment::HEADER_LEN;
         if has_records && writer.offset + len > self.options.max_segment_bytes {
@@ -267,13 +347,13 @@ impl Core {
         record::encode(&mut writer.buf, at, key, value);
         if let Err(error) = writer.active.write_at(&writer.buf, offset) {
             // Don't leave half a record behind, for example on a full disk.
-            writer.poisoned = writer.active.truncate(offset).is_err();
+            if writer.active.truncate(offset).is_err() {
+                self.poisoned.store(true, Ordering::Relaxed);
+            }
             return Err(error.into());
         }
-        if self.options.sync == SyncPolicy::Always {
-            sync(writer)?;
-        }
         writer.offset += len;
+        writer.written += 1;
 
         let location = value.map(|_| Location {
             segment: writer.active.id,
@@ -283,6 +363,54 @@ impl Core {
         let mut state = self.write_state();
         state.total_bytes += len;
         state.apply(key, location);
+        Ok(Ticket(writer.written))
+    }
+
+    /// Returns once the given write is on disk.
+    ///
+    /// An fsync takes milliseconds, but covers everything written before it. So
+    /// when many threads wait, one of them (the leader) runs a single fsync on
+    /// behalf of all. Writes that arrive meanwhile form the next group.
+    fn make_durable(&self, Ticket(ticket): Ticket) -> Result<()> {
+        let mut group = self.lock_group();
+        while group.durable < ticket {
+            if self.poisoned.load(Ordering::Relaxed) {
+                return Err(Error::Poisoned);
+            }
+            if group.syncing {
+                group = self.synced.wait(group).expect("group lock");
+                continue;
+            }
+            group.syncing = true;
+            drop(group);
+            // If the segment is sealed before we sync it, that's fine: sealing
+            // includes an fsync. The same goes for all earlier segments.
+            let (active, written) = {
+                let writer = self.writer.lock().expect("writer lock");
+                (Arc::clone(&writer.active), writer.written)
+            };
+            let result = self.sync(&active);
+            group = self.lock_group();
+            group.syncing = false;
+            if result.is_ok() {
+                group.durable = written;
+            }
+            self.synced.notify_all();
+            result?;
+        }
+        Ok(())
+    }
+
+    fn flush(&self) -> Result<()> {
+        let written = self.lock_writer()?.written;
+        self.make_durable(Ticket(written))
+    }
+
+    fn sync(&self, segment: &Segment) -> Result<()> {
+        segment
+            .sync()
+            .inspect_err(|_| self.poisoned.store(true, Ordering::Relaxed))?;
+        self.fsyncs.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
 
@@ -290,7 +418,7 @@ impl Core {
     fn rotate(&self, writer: &mut Writer) -> Result<()> {
         // Whatever the policy, a sealed segment is complete on disk. That is why
         // recovery may treat damage anywhere but in the newest one as corruption.
-        sync(writer)?;
+        self.sync(&writer.active)?;
         let next = Arc::new(Segment::create(&self.dir, writer.active.id + 1)?);
         let mut state = self.write_state();
         state.segments.insert(next.id, Arc::clone(&next));
@@ -327,7 +455,7 @@ impl Core {
         // A sealed record may be garbage only because of a newer one that has
         // not reached the disk yet. If we deleted it now and the power failed,
         // both versions would be gone. So the newer ones have to be synced first.
-        sync(&mut *self.lock_writer()?)?;
+        self.flush()?;
 
         // Reading in log order is sequential, and thus much faster.
         live.sort_unstable_by_key(|(_, location)| (location.segment, location.offset));
@@ -377,11 +505,29 @@ impl Core {
         let garbage = state.total_bytes - state.live_bytes;
         if self.options.auto_compact && garbage > state.total_bytes / 2 {
             *self.signal.requested.lock().expect("signal lock") = true;
-            self.signal.changed.notify_one();
+            self.signal.changed.notify_all();
         }
     }
 
-    /// Body of the background thread.
+    /// Body of the thread behind [`SyncPolicy::Interval`].
+    fn sync_every(&self, interval: Duration) {
+        let mut guard = self.signal.requested.lock().expect("signal lock");
+        while !self.signal.shutdown.load(Ordering::Relaxed) {
+            drop(guard);
+            // A failure poisons the store, so the next write will report it.
+            let _ = self.flush();
+            guard = self.signal.requested.lock().expect("signal lock");
+            (guard, _) = self
+                .signal
+                .changed
+                .wait_timeout_while(guard, interval, |_| {
+                    !self.signal.shutdown.load(Ordering::Relaxed)
+                })
+                .expect("signal lock");
+        }
+    }
+
+    /// Body of the background compaction thread.
     fn compact_when_requested(&self) {
         let shutdown = || self.signal.shutdown.load(Ordering::Relaxed);
         loop {
@@ -412,10 +558,16 @@ impl Core {
 
     fn lock_writer(&self) -> Result<MutexGuard<'_, Writer>> {
         let writer = self.writer.lock().expect("writer lock");
-        if writer.poisoned {
+        // Checked while holding the lock, so no write can slip in after a failure
+        // that happened before it.
+        if self.poisoned.load(Ordering::Relaxed) {
             return Err(Error::Poisoned);
         }
         Ok(writer)
+    }
+
+    fn lock_group(&self) -> MutexGuard<'_, Group> {
+        self.group.lock().expect("group lock")
     }
 
     fn read_state(&self) -> RwLockReadGuard<'_, State> {
@@ -434,14 +586,6 @@ impl fmt::Debug for Store {
             .field("options", &self.core.options)
             .finish_non_exhaustive()
     }
-}
-
-fn sync(writer: &mut Writer) -> Result<()> {
-    writer
-        .active
-        .sync()
-        .inspect_err(|_| writer.poisoned = true)?;
-    Ok(())
 }
 
 fn check_sizes(key: &[u8], value: &[u8]) -> Result<()> {
@@ -520,4 +664,29 @@ fn check_none_missing(segments: &[Arc<Segment>]) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// After a failed fsync the kernel may drop the data and report success next
+    /// time, so retrying would silently lose writes.
+    #[test]
+    fn a_failed_fsync_stops_all_further_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        store.set(b"before", b"1").unwrap();
+
+        let active = store.core.lock_writer().unwrap().active.clone();
+        active.fail_sync.store(true, Ordering::Relaxed);
+        assert!(matches!(store.set(b"k", b"v"), Err(Error::Io(_))));
+        active.fail_sync.store(false, Ordering::Relaxed);
+
+        assert!(matches!(store.set(b"k", b"v"), Err(Error::Poisoned)));
+        assert!(matches!(store.delete(b"before"), Err(Error::Poisoned)));
+        assert!(matches!(store.compact(), Err(Error::Poisoned)));
+        assert!(matches!(store.flush(), Err(Error::Poisoned)));
+        assert_eq!(store.get(b"before").unwrap().as_deref(), Some(&b"1"[..]));
+    }
 }

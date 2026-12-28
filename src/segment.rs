@@ -27,6 +27,9 @@ pub struct Segment {
     pub compacted: bool,
     path: PathBuf,
     file: File,
+    /// Lets tests simulate a failing disk.
+    #[cfg(test)]
+    pub fail_sync: std::sync::atomic::AtomicBool,
 }
 
 /// Result of reading a segment from start to end.
@@ -53,6 +56,8 @@ impl Segment {
             compacted,
             path,
             file,
+            #[cfg(test)]
+            fail_sync: Default::default(),
         };
         if !compacted && header != encode_header(id, false) {
             return Err(segment.corrupt(0, "not a valid segment header"));
@@ -73,6 +78,10 @@ impl Segment {
     }
 
     pub fn sync(&self) -> io::Result<()> {
+        #[cfg(test)]
+        if self.fail_sync.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(io::Error::other("injected fsync failure"));
+        }
         self.file.sync_data()
     }
 
@@ -196,6 +205,8 @@ impl Builder {
                 compacted,
                 path,
                 file,
+                #[cfg(test)]
+                fail_sync: Default::default(),
             },
             buf: encode_header(id, compacted).to_vec(),
             written: 0,
