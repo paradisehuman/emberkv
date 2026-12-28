@@ -24,3 +24,7 @@ unsafe_code = "forbid"
 [[bench]]
 name = "engine"
 harness = false
+
+[[bench]]
+name = "experiments"
+harness = false
