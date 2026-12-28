@@ -258,6 +258,14 @@ impl Store {
         self.core.flush()
     }
 
+    pub fn contains_key(&self, key: &[u8]) -> bool {
+        self.core.read_state().index.contains_key(key)
+    }
+
+    pub fn options(&self) -> &Options {
+        &self.core.options
+    }
+
     /// Number of keys.
     pub fn len(&self) -> usize {
         self.core.read_state().index.len()

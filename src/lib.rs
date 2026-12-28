@@ -14,10 +14,13 @@
 //! # }
 //! ```
 
+pub mod client;
 mod error;
 mod record;
 mod repair;
+mod resp;
 mod segment;
+pub mod server;
 mod store;
 
 pub use error::{Error, Result};
