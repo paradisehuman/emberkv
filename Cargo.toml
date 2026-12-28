@@ -1,0 +1,21 @@
+[package]
+name = "emberkv"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+description = "A small persistent key-value store: append-only log, crash recovery, compaction, and a Redis-compatible server."
+license = "MIT"
+repository = "https://github.com/paradisehuman/emberkv"
+keywords = ["key-value", "database", "storage", "bitcask", "redis"]
+categories = ["database-implementations"]
+
+[dependencies]
+crc32fast = "1.5"
+thiserror = "2"
+
+[dev-dependencies]
+proptest = "1.12"
+tempfile = "3"
+
+[lints.rust]
+unsafe_code = "forbid"
