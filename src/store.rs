@@ -4,10 +4,12 @@ use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::fs::{self, File, TryLockError};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::thread::{self, JoinHandle};
 
 use crate::record::{self, MAX_KEY_LEN, MAX_VALUE_LEN};
-use crate::segment::{self, Segment};
+use crate::segment::{self, Builder, Segment};
 use crate::{Error, Result};
 
 /// When writes are forced from the operating system's cache to the disk.
@@ -25,6 +27,8 @@ pub struct Options {
     pub sync: SyncPolicy,
     /// Start a new segment once the current one reaches this size.
     pub max_segment_bytes: u64,
+    /// Compact in a background thread once more than half of the log is garbage.
+    pub auto_compact: bool,
 }
 
 impl Default for Options {
@@ -32,6 +36,7 @@ impl Default for Options {
         Options {
             sync: SyncPolicy::Always,
             max_segment_bytes: 64 * 1024 * 1024,
+            auto_compact: true,
         }
     }
 }
@@ -48,13 +53,31 @@ pub struct Stats {
 
 /// A key-value store in a directory. All methods can be called from any thread.
 pub struct Store {
+    core: Arc<Core>,
+    compactor: Option<JoinHandle<()>>,
+}
+
+/// The store itself, shared with the background thread.
+struct Core {
     dir: PathBuf,
     options: Options,
-    /// Lock order: `writer` before `state`.
+    /// Held for the duration of a compaction, so that only one runs at a time.
+    /// Lock order: `compaction`, then `writer`, then `state`.
+    compaction: Mutex<()>,
     writer: Mutex<Writer>,
     state: RwLock<State>,
+    signal: Signal,
     /// Holds the lock on the directory until the store is dropped.
     _lock: File,
+}
+
+/// How the background compaction thread is told what to do.
+#[derive(Default)]
+struct Signal {
+    requested: Mutex<bool>,
+    changed: Condvar,
+    shutdown: AtomicBool,
+    last_error: Mutex<Option<String>>,
 }
 
 struct Writer {
@@ -114,9 +137,11 @@ impl Store {
         fs::create_dir_all(&dir)?;
         let lock = lock_dir(&dir)?;
         let (state, active, offset) = recover(&dir)?;
-        Ok(Store {
+        let auto_compact = options.auto_compact;
+        let core = Arc::new(Core {
             dir,
             options,
+            compaction: Mutex::new(()),
             writer: Mutex::new(Writer {
                 active,
                 offset,
@@ -124,41 +149,42 @@ impl Store {
                 poisoned: false,
             }),
             state: RwLock::new(state),
+            signal: Signal::default(),
             _lock: lock,
-        })
+        });
+        let compactor = if auto_compact {
+            let core = Arc::clone(&core);
+            let thread = thread::Builder::new().name("ember-compact".into());
+            Some(thread.spawn(move || core.compact_when_requested())?)
+        } else {
+            None
+        };
+        Ok(Store { core, compactor })
     }
 
     pub fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
-        let (segment, location) = {
-            let state = self.read_state();
-            let Some(&location) = state.index.get(key) else {
-                return Ok(None);
-            };
-            (Arc::clone(&state.segments[&location.segment]), location)
-        };
-        // The lock is released before touching the disk.
-        segment.read_value(location.offset, location.len).map(Some)
+        self.core.get(key)
     }
 
     pub fn set(&self, key: &[u8], value: &[u8]) -> Result<()> {
         check_sizes(key, value)?;
-        let mut writer = self.lock_writer()?;
-        self.append(&mut writer, key, Some(value))
+        let mut writer = self.core.lock_writer()?;
+        self.core.append(&mut writer, key, Some(value))
     }
 
     /// Removes a key. Returns whether it existed.
     pub fn delete(&self, key: &[u8]) -> Result<bool> {
-        let mut writer = self.lock_writer()?;
-        if !self.read_state().index.contains_key(key) {
+        let mut writer = self.core.lock_writer()?;
+        if !self.core.read_state().index.contains_key(key) {
             return Ok(false);
         }
-        self.append(&mut writer, key, None)?;
+        self.core.append(&mut writer, key, None)?;
         Ok(true)
     }
 
     /// Number of keys.
     pub fn len(&self) -> usize {
-        self.read_state().index.len()
+        self.core.read_state().index.len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -166,7 +192,7 @@ impl Store {
     }
 
     pub fn stats(&self) -> Stats {
-        let state = self.read_state();
+        let state = self.core.read_state();
         Stats {
             keys: state.index.len(),
             segments: state.segments.len(),
@@ -175,20 +201,75 @@ impl Store {
         }
     }
 
+    /// Why the most recent background compaction failed, if it did. It is tried
+    /// again whenever a segment fills up.
+    pub fn compaction_error(&self) -> Option<String> {
+        self.core
+            .signal
+            .last_error
+            .lock()
+            .expect("signal lock")
+            .clone()
+    }
+
+    /// Rewrites the log without overwritten and deleted data.
+    ///
+    /// Other threads can keep reading and writing in the meantime.
+    pub fn compact(&self) -> Result<()> {
+        let running = self.core.lock_compaction();
+        let mut writer = self.core.lock_writer()?;
+        if writer.offset > segment::HEADER_LEN {
+            self.core.rotate(&mut writer)?;
+        }
+        drop(writer);
+        self.core.merge_sealed_segments(&running)
+    }
+}
+
+impl Drop for Store {
+    fn drop(&mut self) {
+        if let Some(compactor) = self.compactor.take() {
+            let requested = self.core.signal.requested.lock();
+            self.core.signal.shutdown.store(true, Ordering::Relaxed);
+            drop(requested);
+            self.core.signal.changed.notify_all();
+            // Waiting guarantees that the directory is unlocked afterwards.
+            let _ = compactor.join();
+        }
+    }
+}
+
+impl Core {
+    fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        let (segment, location) = {
+            let state = self.read_state();
+            let Some(&location) = state.index.get(key) else {
+                return Ok(None);
+            };
+            (Arc::clone(&state.segments[&location.segment]), location)
+        };
+        // The lock is released before touching the disk. If compaction deletes
+        // the file now, our handle still keeps its contents readable.
+        segment.read_value(location.offset, location.len).map(Some)
+    }
+
     fn append(&self, writer: &mut Writer, key: &[u8], value: Option<&[u8]>) -> Result<()> {
         let len = record::encoded_len(key, value) as u64;
         let has_records = writer.offset > segment::HEADER_LEN;
         if has_records && writer.offset + len > self.options.max_segment_bytes {
             self.rotate(writer)?;
+            self.request_compaction_if_worthwhile();
         }
 
         let offset = writer.offset;
         writer.buf.clear();
         let at = writer.active.position(offset);
         record::encode(&mut writer.buf, at, key, value);
-        // If this fails halfway, `offset` stays put: the next write overwrites
-        // the partial record, and recovery would discard it as a torn tail.
-        writer.active.write_at(&writer.buf, offset)?;
+        if let Err(error) = writer.active.write_at(&writer.buf, offset) {
+            // Don't leave half a record behind, for example on a full disk.
+            writer.poisoned = writer.active.truncate(offset).is_err();
+            return Err(error.into());
+        }
         if self.options.sync == SyncPolicy::Always {
             sync(writer)?;
         }
@@ -219,8 +300,115 @@ impl Store {
         Ok(())
     }
 
+    /// Merges all segments but the active one into a single new segment.
+    ///
+    /// The new segment takes the id of the newest one it replaces and is marked
+    /// as compacted: "ignore every segment with a lower id". Renaming it into
+    /// place is therefore the one atomic step that switches from the old data to
+    /// the new, and deletion markers can be dropped, because no older segment
+    /// that they still guard against will ever be read again.
+    fn merge_sealed_segments(&self, _running: &MutexGuard<'_, ()>) -> Result<()> {
+        let (sealed, mut live) = {
+            let state = self.read_state();
+            let mut sealed: Vec<_> = state.segments.values().cloned().collect();
+            let active = sealed.pop().expect("there is always a segment");
+            let live: Vec<_> = state
+                .index
+                .iter()
+                .filter(|(_, location)| location.segment < active.id)
+                .map(|(key, location)| (key.clone(), *location))
+                .collect();
+            (sealed, live)
+        };
+        let Some(target) = sealed.last().map(|segment| segment.id) else {
+            return Ok(());
+        };
+
+        // A sealed record may be garbage only because of a newer one that has
+        // not reached the disk yet. If we deleted it now and the power failed,
+        // both versions would be gone. So the newer ones have to be synced first.
+        sync(&mut *self.lock_writer()?)?;
+
+        // Reading in log order is sequential, and thus much faster.
+        live.sort_unstable_by_key(|(_, location)| (location.segment, location.offset));
+        let segments: HashMap<u64, &Arc<Segment>> =
+            sealed.iter().map(|segment| (segment.id, segment)).collect();
+        let mut merged = Builder::new(&self.dir, target, true)?;
+        for (key, location) in &mut live {
+            if self.signal.shutdown.load(Ordering::Relaxed) {
+                return Ok(()); // the unfinished file is removed on the next start
+            }
+            let value = segments[&location.segment].read_value(location.offset, location.len)?;
+            location.offset = merged.append(key, Some(&value))?;
+            location.segment = target;
+        }
+        let merged_len = merged.len();
+        let merged = Arc::new(merged.publish()?);
+        let mut sealed_len = 0;
+        for segment in &sealed {
+            sealed_len += segment.len()?;
+        }
+
+        let mut state = self.write_state();
+        for (key, new) in live {
+            // Keys written or deleted since we started are newer than our copy.
+            if let Some(current) = state.index.get_mut(&key)
+                && current.segment <= target
+            {
+                *current = new;
+            }
+        }
+        for segment in &sealed {
+            state.segments.remove(&segment.id);
+        }
+        state.segments.insert(target, merged);
+        state.total_bytes = state.total_bytes + merged_len - sealed_len;
+        drop(state);
+
+        // `target` itself has already been replaced by the rename.
+        for segment in &sealed[..sealed.len() - 1] {
+            segment.delete()?;
+        }
+        Ok(())
+    }
+
+    fn request_compaction_if_worthwhile(&self) {
+        let state = self.read_state();
+        let garbage = state.total_bytes - state.live_bytes;
+        if self.options.auto_compact && garbage > state.total_bytes / 2 {
+            *self.signal.requested.lock().expect("signal lock") = true;
+            self.signal.changed.notify_one();
+        }
+    }
+
+    /// Body of the background thread.
+    fn compact_when_requested(&self) {
+        let shutdown = || self.signal.shutdown.load(Ordering::Relaxed);
+        loop {
+            let requested = self.signal.requested.lock().expect("signal lock");
+            let mut requested = self
+                .signal
+                .changed
+                .wait_while(requested, |requested| !*requested && !shutdown())
+                .expect("signal lock");
+            if shutdown() {
+                return;
+            }
+            *requested = false;
+            drop(requested);
+
+            let result = self.merge_sealed_segments(&self.lock_compaction());
+            *self.signal.last_error.lock().expect("signal lock") =
+                result.err().map(|error| error.to_string());
+        }
+    }
+
     // Our own code doesn't panic while holding a lock, and every update to the
     // shared state is complete before its lock is released.
+
+    fn lock_compaction(&self) -> MutexGuard<'_, ()> {
+        self.compaction.lock().expect("compaction lock")
+    }
 
     fn lock_writer(&self) -> Result<MutexGuard<'_, Writer>> {
         let writer = self.writer.lock().expect("writer lock");
@@ -242,8 +430,8 @@ impl Store {
 impl fmt::Debug for Store {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Store")
-            .field("dir", &self.dir)
-            .field("options", &self.options)
+            .field("dir", &self.core.dir)
+            .field("options", &self.core.options)
             .finish_non_exhaustive()
     }
 }
@@ -296,6 +484,9 @@ fn recover(dir: &Path) -> Result<(State, Arc<Segment>, u64)> {
     if segments.is_empty() {
         segments.push(Arc::new(Segment::create(dir, 1)?));
     }
+    // A crash during compaction can leave segments that are already merged.
+    let first = segments.iter().rposition(|segment| segment.compacted);
+    let obsolete: Vec<_> = segments.drain(..first.unwrap_or(0)).collect();
     check_none_missing(&segments)?;
 
     let mut state = State::default();
@@ -322,12 +513,18 @@ fn recover(dir: &Path) -> Result<(State, Arc<Segment>, u64)> {
         state.total_bytes += scan.end;
         state.segments.insert(segment.id, Arc::clone(segment));
     }
+    // Only now do we know that the merged data is intact.
+    for segment in obsolete {
+        segment.delete()?;
+    }
     let active = segments.pop().expect("there is always a segment");
     Ok((state, active, end))
 }
 
 fn check_none_missing(segments: &[Arc<Segment>]) -> Result<()> {
-    for (expected, segment) in (1..).zip(segments) {
+    let first = &segments[0];
+    let start = if first.compacted { first.id } else { 1 };
+    for (expected, segment) in (start..).zip(segments) {
         if segment.id != expected {
             return Err(segment.corrupt(0, format!("segment {expected} is missing")));
         }

@@ -6,7 +6,7 @@
 //! simple.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
@@ -22,6 +22,9 @@ const TMP_EXTENSION: &str = "tmp";
 #[derive(Debug)]
 pub struct Segment {
     pub id: u64,
+    /// Whether this is the output of a compaction, which makes every segment
+    /// with a lower id obsolete.
+    pub compacted: bool,
     path: PathBuf,
     file: File,
 }
@@ -36,34 +39,29 @@ pub struct Scan {
 
 impl Segment {
     /// Creates an empty segment.
-    ///
-    /// The file only gets its real name once the header is safely on disk, so a
-    /// crash can't leave a segment behind without a valid header.
     pub fn create(dir: &Path, id: u64) -> Result<Segment> {
-        let path = dir.join(format!("{id:010}.{EXTENSION}"));
-        let tmp = path.with_extension(TMP_EXTENSION);
-        let mut file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&tmp)?;
-        file.write_all(&encode_header(id))?;
-        file.sync_data()?;
-        fs::rename(&tmp, &path)?;
-        sync_dir(dir)?;
-        Ok(Segment { id, path, file })
+        Builder::new(dir, id, false)?.publish()
     }
 
     pub fn open(path: PathBuf, id: u64) -> Result<Segment> {
         let file = OpenOptions::new().read(true).write(true).open(&path)?;
         let mut header = Vec::new();
         (&file).take(HEADER_LEN).read_to_end(&mut header)?;
-        let segment = Segment { id, path, file };
-        if header != encode_header(id) {
+        let compacted = header == encode_header(id, true);
+        let segment = Segment {
+            id,
+            compacted,
+            path,
+            file,
+        };
+        if !compacted && header != encode_header(id, false) {
             return Err(segment.corrupt(0, "not a valid segment header"));
         }
         Ok(segment)
+    }
+
+    pub fn delete(&self) -> io::Result<()> {
+        fs::remove_file(&self.path)
     }
 
     pub fn len(&self) -> io::Result<u64> {
@@ -160,6 +158,79 @@ impl Segment {
     }
 }
 
+/// Writes a segment that nobody can see until it is complete.
+///
+/// The file only gets its real name in [`publish`](Self::publish), once all of
+/// it is safely on disk. A crash before that leaves a `.tmp` file, which the
+/// next start removes.
+pub struct Builder {
+    dir: PathBuf,
+    tmp: PathBuf,
+    segment: Segment,
+    buf: Vec<u8>,
+    /// Bytes already written to the file. `buf` goes after them.
+    written: u64,
+}
+
+impl Builder {
+    const BUFFER: usize = 1024 * 1024;
+
+    pub fn new(dir: &Path, id: u64, compacted: bool) -> Result<Builder> {
+        let path = dir.join(format!("{id:010}.{EXTENSION}"));
+        let tmp = path.with_extension(TMP_EXTENSION);
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&tmp)?;
+        Ok(Builder {
+            dir: dir.into(),
+            tmp,
+            segment: Segment {
+                id,
+                compacted,
+                path,
+                file,
+            },
+            buf: encode_header(id, compacted).to_vec(),
+            written: 0,
+        })
+    }
+
+    /// Appends a record and returns its offset.
+    pub fn append(&mut self, key: &[u8], value: Option<&[u8]>) -> Result<u64> {
+        if self.buf.len() >= Self::BUFFER {
+            self.flush()?;
+        }
+        let offset = self.len();
+        let at = self.segment.position(offset);
+        record::encode(&mut self.buf, at, key, value);
+        Ok(offset)
+    }
+
+    pub fn len(&self) -> u64 {
+        self.written + self.buf.len() as u64
+    }
+
+    fn flush(&mut self) -> Result<()> {
+        self.segment.write_at(&self.buf, self.written)?;
+        self.written += self.buf.len() as u64;
+        self.buf.clear();
+        Ok(())
+    }
+
+    /// Makes the segment durable and gives it its real name, atomically
+    /// replacing any previous segment with the same id.
+    pub fn publish(mut self) -> Result<Segment> {
+        self.flush()?;
+        self.segment.sync()?;
+        fs::rename(&self.tmp, &self.segment.path)?;
+        File::open(&self.dir)?.sync_all()?; // makes the rename itself durable
+        Ok(self.segment)
+    }
+}
+
 /// Reads one record into `buf`, given that `remaining` bytes are left.
 fn read_record(
     reader: &mut impl Read,
@@ -183,10 +254,11 @@ fn read_record(
     Ok(Ok(()))
 }
 
-fn encode_header(id: u64) -> [u8; HEADER_LEN as usize] {
+fn encode_header(id: u64, compacted: bool) -> [u8; HEADER_LEN as usize] {
     let mut header = [0; HEADER_LEN as usize];
     header[..4].copy_from_slice(MAGIC);
     header[4] = VERSION;
+    header[5] = u8::from(compacted);
     header[8..16].copy_from_slice(&id.to_le_bytes());
     let crc = crc32fast::hash(&header[..16]);
     header[16..].copy_from_slice(&crc.to_le_bytes());
@@ -214,9 +286,4 @@ pub fn list(dir: &Path) -> Result<Vec<(u64, PathBuf)>> {
     }
     found.sort();
     Ok(found)
-}
-
-/// Makes renames and deletions in `dir` durable.
-pub fn sync_dir(dir: &Path) -> io::Result<()> {
-    File::open(dir)?.sync_all()
 }
