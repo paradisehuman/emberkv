@@ -109,3 +109,60 @@ fn a_corrupt_store_points_to_repair_which_fixes_it() {
     );
     assert_eq!(stdout(&ember(dir.path(), &["get", "c"])), "value\n");
 }
+
+/// Starts `ember serve` and returns it with the address it listens on.
+fn serve(dir: &Path) -> (std::process::Child, String) {
+    use std::io::{BufRead, BufReader};
+    let mut server = Command::new(env!("CARGO_BIN_EXE_ember"))
+        .args(["serve", "--addr", "127.0.0.1:0", "--sync", "50ms", "--dir"])
+        .arg(dir)
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    let stdout = server.stdout.take().unwrap();
+    BufReader::new(stdout).read_line(&mut line).unwrap();
+    let addr = line.trim().strip_prefix("listening on ").expect(&line);
+    (server, addr.to_string())
+}
+
+#[test]
+fn commands_can_be_sent_to_a_running_server() {
+    let dir = tempdir().unwrap();
+    let (mut server, addr) = serve(dir.path());
+    let remote = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_ember"))
+            .args(["--connect", &addr])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    assert!(remote(&["set", "k", "v"]).status.success());
+    assert_eq!(stdout(&remote(&["get", "k"])), "v\n");
+    assert!(stdout(&remote(&["stats"])).contains("keys          1\n"));
+    assert!(remote(&["compact"]).status.success());
+    assert!(remote(&["delete", "k"]).status.success());
+    assert_eq!(remote(&["get", "k"]).status.code(), Some(1));
+    assert_eq!(remote(&["set", "", "v"]).status.code(), Some(2));
+
+    // Meanwhile, the directory belongs to the server.
+    let local = ember(dir.path(), &["get", "k"]);
+    assert_eq!(local.status.code(), Some(2));
+    assert!(stderr(&local).contains("--connect"), "{local:?}");
+
+    // SIGTERM is how service managers ask for a clean exit.
+    let pid = server.id().to_string();
+    assert!(Command::new("kill").arg(pid).status().unwrap().success());
+    assert!(server.wait().unwrap().success());
+}
+
+#[test]
+fn an_invalid_sync_policy_is_explained() {
+    let dir = tempdir().unwrap();
+    let output = ember(dir.path(), &["serve", "--sync", "sometimes"]);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(
+        stderr(&output).contains("always, never, or an interval"),
+        "{output:?}"
+    );
+}

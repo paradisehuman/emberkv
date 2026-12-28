@@ -56,6 +56,17 @@ pub struct Stats {
     pub fsyncs: u64,
 }
 
+/// One `name:value` line per number, which both people and scripts can read.
+impl fmt::Display for Stats {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        writeln!(f, "keys:{}", self.keys)?;
+        writeln!(f, "segments:{}", self.segments)?;
+        writeln!(f, "live_bytes:{}", self.live_bytes)?;
+        writeln!(f, "total_bytes:{}", self.total_bytes)?;
+        writeln!(f, "fsyncs:{}", self.fsyncs)
+    }
+}
+
 /// Identifies a write, so that [`Store::commit`] can wait for it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Ticket(u64);

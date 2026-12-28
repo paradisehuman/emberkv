@@ -245,17 +245,8 @@ fn delete_all(store: &Store, keys: &[&[u8]], last_write: &mut Option<Ticket>) ->
 }
 
 fn info_text(store: &Store) -> String {
-    let stats = store.stats();
-    format!(
-        "keys:{}\r\nsegments:{}\r\nlive_bytes:{}\r\ntotal_bytes:{}\r\nfsyncs:{}\r\n\
-         compaction_error:{}\r\n",
-        stats.keys,
-        stats.segments,
-        stats.live_bytes,
-        stats.total_bytes,
-        stats.fsyncs,
-        store.compaction_error().unwrap_or_default()
-    )
+    let error = store.compaction_error().unwrap_or_default();
+    format!("{}compaction_error:{error}\n", store.stats()).replace('\n', "\r\n")
 }
 
 fn write_error(output: &mut Vec<u8>, message: impl ToString) {
