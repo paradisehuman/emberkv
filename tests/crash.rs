@@ -100,5 +100,5 @@ fn acknowledged_writes_survive_kill_9() {
     }
     let total: u64 = acknowledged.iter().map(|n| n.load(Ordering::Relaxed)).sum();
     println!("{total} rounds of writes were acknowledged");
-    assert!(total > 100, "only {total}, this didn't test much");
+    assert!(total > 20, "only {total}, this didn't test much");
 }

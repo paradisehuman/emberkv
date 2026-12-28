@@ -31,3 +31,7 @@ harness = false
 [[bench]]
 name = "experiments"
 harness = false
+
+[[bench]]
+name = "server"
+harness = false
