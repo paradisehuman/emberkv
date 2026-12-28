@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::record::{self, MAX_KEY_LEN, MAX_VALUE_LEN};
 use crate::segment::{self, Builder, Segment};
@@ -96,6 +96,8 @@ struct Group {
     durable: u64,
     /// Whether some thread is running an fsync right now.
     syncing: bool,
+    /// How many writes the last fsync covered.
+    last_size: u64,
 }
 
 /// How the background threads are told what to do.
@@ -371,6 +373,11 @@ impl Core {
     /// An fsync takes milliseconds, but covers everything written before it. So
     /// when many threads wait, one of them (the leader) runs a single fsync on
     /// behalf of all. Writes that arrive meanwhile form the next group.
+    ///
+    /// When an fsync finishes, all of its threads start their next write at the
+    /// same time. A leader that synced at once would leave most of them behind,
+    /// so it first waits a moment for the group to be as large as the last one.
+    /// A single writer never waits, since its groups have a size of one.
     fn make_durable(&self, Ticket(ticket): Ticket) -> Result<()> {
         let mut group = self.lock_group();
         while group.durable < ticket {
@@ -382,7 +389,9 @@ impl Core {
                 continue;
             }
             group.syncing = true;
+            let expected = group.durable + group.last_size;
             drop(group);
+            self.wait_for_writes(expected);
             // If the segment is sealed before we sync it, that's fine: sealing
             // includes an fsync. The same goes for all earlier segments.
             let (active, written) = {
@@ -393,12 +402,23 @@ impl Core {
             group = self.lock_group();
             group.syncing = false;
             if result.is_ok() {
+                group.last_size = written - group.durable;
                 group.durable = written;
             }
             self.synced.notify_all();
             result?;
         }
         Ok(())
+    }
+
+    /// Waits until this many writes were made, or a time limit is reached.
+    fn wait_for_writes(&self, expected: u64) {
+        const LIMIT: Duration = Duration::from_millis(1);
+        let start = Instant::now();
+        while self.writer.lock().expect("writer lock").written < expected && start.elapsed() < LIMIT
+        {
+            thread::sleep(Duration::from_micros(50));
+        }
     }
 
     fn flush(&self) -> Result<()> {
