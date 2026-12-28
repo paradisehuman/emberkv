@@ -3,11 +3,11 @@
 use std::ffi::OsString;
 use std::io::{self, Write};
 use std::os::unix::ffi::OsStrExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
-use emberkv::Store;
+use emberkv::{Error, Store};
 
 /// A small persistent key-value store.
 #[derive(Parser)]
@@ -42,6 +42,13 @@ enum Command {
     },
     /// Show how much is stored and how much of it is garbage.
     Stats,
+    /// Rewrite the log without overwritten and deleted data.
+    Compact,
+    /// Rescue the intact records of a store that is corrupt.
+    ///
+    /// Damaged files are backed up first. If the latest version of a key was
+    /// damaged, its previous version comes back.
+    Repair,
 }
 
 /// Exit codes: 0 for success, 1 for "key not found", 2 for errors.
@@ -54,6 +61,9 @@ fn main() -> ExitCode {
         }
         Err(error) => {
             eprintln!("error: {error}");
+            if let Error::Corrupt { .. } = error {
+                eprintln!("hint: `ember repair` rescues what is still intact");
+            }
             ExitCode::from(2)
         }
     }
@@ -61,6 +71,10 @@ fn main() -> ExitCode {
 
 /// Returns whether the key, if the command takes one, was found.
 fn run(cli: Cli) -> emberkv::Result<bool> {
+    if let Command::Repair = cli.command {
+        repair(&cli.dir)?;
+        return Ok(true);
+    }
     let store = Store::open(&cli.dir)?;
     match cli.command {
         Command::Get { key } => {
@@ -79,6 +93,27 @@ fn run(cli: Cli) -> emberkv::Result<bool> {
             println!("live bytes    {}", stats.live_bytes);
             println!("total bytes   {}", stats.total_bytes);
         }
+        Command::Compact => {
+            let before = store.stats().total_bytes;
+            store.compact()?;
+            println!("compacted {before} bytes to {}", store.stats().total_bytes);
+        }
+        Command::Repair => unreachable!("handled above"),
     }
     Ok(true)
+}
+
+fn repair(dir: &Path) -> emberkv::Result<()> {
+    let repairs = emberkv::repair(dir)?;
+    if repairs.is_empty() {
+        println!("nothing to repair");
+    }
+    for repair in repairs {
+        println!(
+            "dropped {} damaged bytes, original kept as {}",
+            repair.lost_bytes,
+            repair.backup.display()
+        );
+    }
+    Ok(())
 }

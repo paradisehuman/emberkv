@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
-use std::fs::{self, File, TryLockError};
+use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
@@ -135,7 +135,7 @@ impl Store {
     pub fn open_with(dir: impl AsRef<Path>, options: Options) -> Result<Store> {
         let dir = dir.as_ref().to_path_buf();
         fs::create_dir_all(&dir)?;
-        let lock = lock_dir(&dir)?;
+        let lock = segment::lock_dir(&dir)?;
         let (state, active, offset) = recover(&dir)?;
         let auto_compact = options.auto_compact;
         let core = Arc::new(Core {
@@ -463,17 +463,6 @@ fn check_sizes(key: &[u8], value: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// Two processes appending to the same log would destroy it. The operating
-/// system releases this lock when we exit, even after a crash.
-fn lock_dir(dir: &Path) -> Result<File> {
-    let file = File::create(dir.join("LOCK"))?;
-    match file.try_lock() {
-        Ok(()) => Ok(file),
-        Err(TryLockError::WouldBlock) => Err(Error::Locked { dir: dir.into() }),
-        Err(TryLockError::Error(error)) => Err(error.into()),
-    }
-}
-
 /// Rebuilds the index by replaying the log. Returns the state, the segment to
 /// append to, and the offset to continue at.
 fn recover(dir: &Path) -> Result<(State, Arc<Segment>, u64)> {
@@ -492,13 +481,14 @@ fn recover(dir: &Path) -> Result<(State, Arc<Segment>, u64)> {
     let mut state = State::default();
     let mut end = 0;
     for (i, segment) in segments.iter().enumerate() {
-        let scan = segment.scan(|offset, record| {
+        let scan = segment.scan(segment::HEADER_LEN, |offset, record| {
             let location = record.value.map(|_| Location {
                 segment: segment.id,
                 offset,
                 len: record::encoded_len(record.key, record.value) as u32,
             });
             state.apply(record.key, location);
+            Ok(())
         })?;
         if let Some(reason) = scan.damage {
             // A crash can only cut off the end of the newest segment. Anything

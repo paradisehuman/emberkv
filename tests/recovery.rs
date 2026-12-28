@@ -166,3 +166,55 @@ fn bit_rot_after_opening_is_caught_on_read() {
     fs::write(&log, &bytes).unwrap();
     assert!(matches!(store.get(b"k"), Err(Error::Corrupt { .. })));
 }
+
+#[test]
+fn repair_saves_everything_but_the_damaged_record() {
+    let dir = tempdir().unwrap();
+    let ends = three_records(dir.path());
+    let log = segments(dir.path()).remove(0);
+    let mut bytes = fs::read(&log).unwrap();
+    bytes[ends[0] + 15] ^= 1; // inside `b`
+    fs::write(&log, &bytes).unwrap();
+
+    let repairs = emberkv::repair(dir.path()).unwrap();
+    assert_eq!(repairs.len(), 1);
+    assert_eq!(repairs[0].lost_bytes as usize, ends[1] - ends[0]);
+    assert_eq!(fs::read(&repairs[0].backup).unwrap(), bytes);
+
+    let store = open(dir.path());
+    assert_eq!(get(&store, "a").as_deref(), Some("aaaaaaaaaa"));
+    assert_eq!(get(&store, "b"), None);
+    assert_eq!(get(&store, "c").as_deref(), Some("cccccccccc"));
+}
+
+#[test]
+fn repair_leaves_a_healthy_store_alone() {
+    let dir = tempdir().unwrap();
+    many_segments(dir.path());
+    let before: Vec<_> = segments(dir.path())
+        .iter()
+        .map(|p| fs::read(p).unwrap())
+        .collect();
+    assert!(emberkv::repair(dir.path()).unwrap().is_empty());
+    let after: Vec<_> = segments(dir.path())
+        .iter()
+        .map(|p| fs::read(p).unwrap())
+        .collect();
+    assert_eq!(before, after);
+}
+
+#[test]
+fn a_second_repair_keeps_the_first_backup() {
+    let dir = tempdir().unwrap();
+    let ends = three_records(dir.path());
+    let log = segments(dir.path()).remove(0);
+    let mut backups = Vec::new();
+    for _ in 0..2 {
+        let mut bytes = fs::read(&log).unwrap();
+        bytes[ends[0] + 15] ^= 1;
+        fs::write(&log, &bytes).unwrap();
+        backups.push(emberkv::repair(dir.path()).unwrap().remove(0).backup);
+    }
+    assert_ne!(backups[0], backups[1]);
+    assert!(backups.iter().all(|path| path.exists()));
+}

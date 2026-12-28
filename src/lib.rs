@@ -16,9 +16,11 @@
 
 mod error;
 mod record;
+mod repair;
 mod segment;
 mod store;
 
 pub use error::{Error, Result};
 pub use record::{MAX_KEY_LEN, MAX_VALUE_LEN};
+pub use repair::{Repair, repair};
 pub use store::{Options, Stats, Store, SyncPolicy};

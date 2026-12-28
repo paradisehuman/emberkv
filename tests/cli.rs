@@ -70,3 +70,42 @@ fn stats_describe_the_store() {
     assert!(output.contains("keys          1\n"), "{output}");
     assert!(output.contains("segments      1\n"), "{output}");
 }
+
+#[test]
+fn compact_shrinks_the_log() {
+    let dir = tempdir().unwrap();
+    let big = "x".repeat(10_000);
+    for _ in 0..3 {
+        ember(dir.path(), &["set", "k", &big]);
+    }
+    let output = ember(dir.path(), &["compact"]);
+    assert!(output.status.success());
+    assert!(stdout(&output).starts_with("compacted 30"), "{output:?}");
+    assert_eq!(
+        stdout(&ember(dir.path(), &["get", "k"])),
+        format!("{big}\n")
+    );
+}
+
+#[test]
+fn a_corrupt_store_points_to_repair_which_fixes_it() {
+    let dir = tempdir().unwrap();
+    for key in ["a", "b", "c"] {
+        ember(dir.path(), &["set", key, "value"]);
+    }
+    let log = dir.path().join("0000000001.log");
+    let mut bytes = std::fs::read(&log).unwrap();
+    bytes[34] ^= 1; // inside the first record
+    std::fs::write(&log, bytes).unwrap();
+
+    let broken = ember(dir.path(), &["get", "c"]);
+    assert_eq!(broken.status.code(), Some(2));
+    assert!(stderr(&broken).contains("ember repair"), "{broken:?}");
+
+    let repaired = ember(dir.path(), &["repair"]);
+    assert!(
+        stdout(&repaired).contains("dropped 19 damaged bytes"),
+        "{repaired:?}"
+    );
+    assert_eq!(stdout(&ember(dir.path(), &["get", "c"])), "value\n");
+}

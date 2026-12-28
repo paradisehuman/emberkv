@@ -5,7 +5,7 @@
 //! are immutable, which is what makes lock-free reads and background compaction
 //! simple.
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
@@ -100,18 +100,22 @@ impl Segment {
         Ok(buf)
     }
 
-    /// Calls `visit` with every valid record, stopping at the first bad one.
-    pub fn scan(&self, mut visit: impl FnMut(u64, Record<'_>)) -> Result<Scan> {
+    /// Calls `visit` with every record from `start` on, up to the first bad one.
+    pub fn scan(
+        &self,
+        start: u64,
+        mut visit: impl FnMut(u64, Record<'_>) -> Result<()>,
+    ) -> Result<Scan> {
         let file_len = self.len()?;
         let mut reader = BufReader::with_capacity(256 * 1024, &self.file);
-        reader.seek(SeekFrom::Start(HEADER_LEN))?;
-        let mut offset = HEADER_LEN;
+        reader.seek(SeekFrom::Start(start))?;
+        let mut offset = start;
         let mut buf = Vec::new();
         while offset < file_len {
             let damage = match read_record(&mut reader, &mut buf, file_len - offset)? {
                 Ok(()) => match record::decode(&buf, self.position(offset)) {
                     Ok(record) => {
-                        visit(offset, record);
+                        visit(offset, record)?;
                         offset += buf.len() as u64;
                         continue;
                     }
@@ -286,4 +290,15 @@ pub fn list(dir: &Path) -> Result<Vec<(u64, PathBuf)>> {
     }
     found.sort();
     Ok(found)
+}
+
+/// Two processes appending to the same log would destroy it. The operating
+/// system releases this lock when we exit, even after a crash.
+pub fn lock_dir(dir: &Path) -> Result<File> {
+    let file = File::create(dir.join("LOCK"))?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(TryLockError::WouldBlock) => Err(Error::Locked { dir: dir.into() }),
+        Err(TryLockError::Error(error)) => Err(error.into()),
+    }
 }
